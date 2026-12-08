@@ -2,11 +2,25 @@
 
 from contextlib import closing, contextmanager
 import fcntl
+import hashlib
 import os
+import re
 import sqlite3
+import struct
 
 MAX_CANDIDATE_ROWS = 65536
 MAX_BATCH = 32
+
+# Cold-archive limits from the archive contract.
+MAX_ARCHIVE_KEYS = 1024
+MAX_ARCHIVE_BODY = 64 * 1024
+MAX_ARCHIVE_PAGE_LIMIT = 32
+MAX_ARCHIVE_IDS_LIFETIME = 4096
+MAX_UNCONFIRMED_ARCHIVES = 4
+_ARCHIVE_ID_RE = re.compile(r"[A-Za-z0-9-]{1,32}\Z")
+_ARCHIVE_FRAME = struct.Struct(">qI")
+_SQLITE_INT_MIN = -(1 << 63)
+_SQLITE_INT_MAX = (1 << 63) - 1
 
 _PART_COLUMN_TYPES = {
     "rows": "INTEGER NOT NULL DEFAULT 0",
@@ -25,7 +39,8 @@ _SCHEMA = """
     CREATE UNIQUE INDEX IF NOT EXISTS start ON parts(lo) WHERE lo IS NOT NULL;
     CREATE TABLE IF NOT EXISTS events (
         part TEXT NOT NULL REFERENCES parts(name), event_id INTEGER NOT NULL,
-        body BLOB NOT NULL, PRIMARY KEY(part, event_id),
+        body BLOB NOT NULL, inst INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(part, event_id),
         CHECK (typeof(event_id) = 'integer' AND typeof(body) = 'blob')
     ) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS events_key ON events(event_id);
@@ -43,6 +58,24 @@ _SCHEMA = """
         scan_count INTEGER NOT NULL DEFAULT 0,
         scan_last_key INTEGER
     );
+    CREATE TABLE IF NOT EXISTS archives (
+        archive_id TEXT PRIMARY KEY,
+        part TEXT NOT NULL, lo INTEGER NOT NULL, hi INTEGER NOT NULL,
+        count INTEGER NOT NULL, digest BLOB NOT NULL,
+        status TEXT NOT NULL DEFAULT 'sealed'
+            CHECK (status IN ('sealed', 'confirmed'))
+    );
+    CREATE TABLE IF NOT EXISTS archive_copies (
+        archive_id TEXT NOT NULL,
+        event_key INTEGER NOT NULL,
+        part TEXT NOT NULL,
+        inst INTEGER NOT NULL,
+        PRIMARY KEY (archive_id, event_key, part, inst)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS inst_seq (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        next_inst INTEGER NOT NULL
+    );
 """
 
 
@@ -57,6 +90,7 @@ class NoPartition(LookupError):
 class Table:
     def __init__(self, path):
         self.path = os.fspath(path)
+        self.archive_dir = self.path + ".archives"
         with closing(sqlite3.connect(self.path)) as db, db:
             db.executescript(_SCHEMA)
             columns = [row[1] for row in db.execute("PRAGMA table_info(parts)")]
@@ -76,6 +110,20 @@ class Table:
                         max_key = (SELECT MAX(event_id) FROM events
                                    WHERE events.part = parts.name)
                 """)
+            event_columns = [row[1]
+                              for row in db.execute("PRAGMA table_info(events)")]
+            if "inst" not in event_columns:
+                # Rows created by older versions share the legacy token 0;
+                # new inserts receive a fresh monotonic token.
+                db.execute(
+                    "ALTER TABLE events ADD COLUMN inst INTEGER NOT NULL "
+                    "DEFAULT 0")
+            # Persistent, never-reused instance token generator.  Deriving
+            # tokens from MAX(events.inst) could recycle a token after the
+            # last row of a key/table is deleted and reinserted.
+            db.execute(
+                "INSERT OR IGNORE INTO inst_seq(id, next_inst) "
+                "VALUES (1, 1)")
 
     @contextmanager
     def _transaction(self, *, write=False):
@@ -113,6 +161,20 @@ class Table:
             "UNIQUE constraint failed: events.part, events.event_id")
 
     @staticmethod
+    def _next_inst_block(db, count):
+        """Reserve ``count`` never-reused instance tokens in a write tx.
+
+        Returns the first token; tokens are ``start .. start + count - 1``.
+        The caller already holds a write transaction (BEGIN IMMEDIATE), so
+        the read/update of the one-row sequence cannot race another writer.
+        """
+        start = db.execute(
+            "SELECT next_inst FROM inst_seq WHERE id = 1").fetchone()[0]
+        db.execute("UPDATE inst_seq SET next_inst = ? WHERE id = 1",
+                   (start + count,))
+        return start
+
+    @staticmethod
     def _validate_online(batch, checkpoint, lo=None, hi=None):
         if lo is not None and (type(lo) is not int or type(hi) is not int
                                or lo >= hi):
@@ -127,6 +189,8 @@ class Table:
             db.execute("INSERT INTO parts(name, rows) VALUES (?, 0)", (name,))
             count = 0
             low = high = None
+            start_inst = db.execute(
+                "SELECT next_inst FROM inst_seq WHERE id = 1").fetchone()[0]
 
             def payload():
                 nonlocal count, low, high
@@ -134,9 +198,14 @@ class Table:
                     count += 1
                     low = key if low is None or key < low else low
                     high = key if high is None or key > high else high
-                    yield name, key, body
+                    yield name, key, body, start_inst + count - 1
 
-            db.executemany("INSERT INTO events VALUES (?, ?, ?)", payload())
+            db.executemany(
+                "INSERT INTO events(part, event_id, body, inst) "
+                "VALUES (?, ?, ?, ?)", payload())
+            # Advance the persistent token sequence over the whole batch.
+            db.execute("UPDATE inst_seq SET next_inst = ? WHERE id = 1",
+                       (start_inst + count,))
             db.execute("""
                 UPDATE parts SET rows = ?, min_key = ?, max_key = ? WHERE name = ?
             """, (count, low, high, name))
@@ -229,15 +298,20 @@ class Table:
                 if candidate is not None and candidate[0] != body:
                     raise PartitionConflict(
                         f"candidate event {key} has different bytes")
+            inst = self._next_inst_block(db, 1)
             part = db.execute("SELECT name FROM parts WHERE lo <= ? AND hi > ?",
                               (key, key)).fetchone()
             if part is not None:
-                db.execute("INSERT INTO events VALUES (?, ?, ?)",
-                           (part[0], key, body))
+                db.execute(
+                    "INSERT INTO events(part, event_id, body, inst) "
+                    "VALUES (?, ?, ?, ?)",
+                    (part[0], key, body, inst))
                 return part[0]
             if default is not None:
-                db.execute("INSERT INTO events VALUES (?, ?, ?)",
-                           (default, key, body))
+                db.execute(
+                    "INSERT INTO events(part, event_id, body, inst) "
+                    "VALUES (?, ?, ?, ?)",
+                    (default, key, body, inst))
                 return default
             raise NoPartition(key)
 
@@ -393,3 +467,296 @@ class Table:
                         WHERE id = 1
                     """, (scan_count, scan_last_key))
                 checkpoint(scan_count)
+
+    # ------------------------------------------------------------------
+    # Cold archives: seal a fixed visible cut of one published partition,
+    # page the immutable archive, and retire the exact cut instances.
+    # ------------------------------------------------------------------
+
+    @contextmanager
+    def _archive_lock(self):
+        """Cross-process guard for the single seal/retire in flight."""
+        lock_path = self.path + ".archive-lock"
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise PartitionConflict(
+                    "another seal or retire is running") from None
+            yield
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+    @staticmethod
+    def _validate_archive_id(archive_id):
+        if not isinstance(archive_id, str) or \
+                _ARCHIVE_ID_RE.fullmatch(archive_id) is None:
+            raise ValueError(
+                "archive_id must be 1..32 ASCII letters, digits or hyphens")
+
+    @staticmethod
+    def _validate_sqlite_int(value, name, *, allow_none=False):
+        if allow_none and value is None:
+            return None
+        # `type(...) is int` rejects bool and other integer-like values.
+        if type(value) is not int or \
+                value < _SQLITE_INT_MIN or value > _SQLITE_INT_MAX:
+            raise ValueError(f"{name} must be a SQLite signed integer")
+        return value
+
+    def _archive_file_paths(self, archive_id):
+        final_path = os.path.join(self.archive_dir, archive_id + ".arc")
+        tmp_path = os.path.join(self.archive_dir, archive_id + ".tmp")
+        return final_path, tmp_path
+
+    @staticmethod
+    def _archive_digest_frame(key, body):
+        return _ARCHIVE_FRAME.pack(key, len(body)) + body
+
+    def seal(self, archive_id, part, lo, hi, *, on_cut=None):
+        """Fix a visible cut of ``[lo, hi)`` inside published ``part``.
+
+        Returns ``(logical_count, sha256_digest)``.  The archive payload is
+        a concatenation of ``struct.pack('>qI', key, len(body)) + body``
+        frames in ascending key order, with identical ``(key, body)``
+        physical copies collapsed to one record.
+        """
+        self._validate_archive_id(archive_id)
+        lo = self._validate_sqlite_int(lo, "lo")
+        hi = self._validate_sqlite_int(hi, "hi")
+        if lo >= hi:
+            raise ValueError("expected a nonempty integer interval")
+        if on_cut is not None and not callable(on_cut):
+            raise ValueError("on_cut must be callable")
+        if type(part) is not str or not part:
+            raise ValueError("part must be a partition name")
+
+        with self._archive_lock():
+            # Resolve idempotency / lifecycle / range state before taking
+            # the cut.  The lock makes seal/retire serialization global.
+            with self._transaction() as db:
+                existing = db.execute(
+                    "SELECT part, lo, hi, count, digest, status "
+                    "FROM archives WHERE archive_id = ?",
+                    (archive_id,)).fetchone()
+                if existing is not None:
+                    _part, _lo, _hi, count, digest, status = existing
+                    if status == "confirmed":
+                        raise PartitionConflict(
+                            "confirmed archive id cannot be sealed again")
+                    if (_part, _lo, _hi) != (part, lo, hi):
+                        raise PartitionConflict(
+                            "archive id is already used with different "
+                            "parameters")
+                    # Successful retry with the same parameters returns the
+                    # original result and never invokes on_cut again.
+                    return count, bytes(digest)
+
+                id_total = db.execute(
+                    "SELECT COUNT(*) FROM archives").fetchone()[0]
+                if id_total >= MAX_ARCHIVE_IDS_LIFETIME:
+                    raise PartitionConflict(
+                        f"at most {MAX_ARCHIVE_IDS_LIFETIME} archive ids "
+                        "may be used per database")
+                open_total = db.execute(
+                    "SELECT COUNT(*) FROM archives WHERE status = 'sealed'"
+                ).fetchone()[0]
+                if open_total >= MAX_UNCONFIRMED_ARCHIVES:
+                    raise PartitionConflict(
+                        f"at most {MAX_UNCONFIRMED_ARCHIVES} unconfirmed "
+                        "archives may exist")
+                part_row = db.execute(
+                    "SELECT lo, hi FROM parts WHERE name = ?",
+                    (part,)).fetchone()
+                if part_row is None or part_row[0] is None:
+                    raise PartitionConflict(
+                        f"partition {part!r} is not a published range")
+                part_lo, part_hi = part_row
+                if lo < part_lo or hi > part_hi:
+                    raise PartitionConflict(
+                        f"interval [{lo}, {hi}) is not fully contained in "
+                        f"partition {part!r} range [{part_lo}, {part_hi})")
+                default = self._default_name(db)
+
+            os.makedirs(self.archive_dir, exist_ok=True)
+            final_path, tmp_path = self._archive_file_paths(archive_id)
+            hasher = hashlib.sha256()
+            copies = []
+            count = 0
+            try:
+                # Stream the cut straight from one consistent statement into
+                # the staging file and the digest; bodies are never held in
+                # bulk so a full 1024 x 64 KiB archive fits a 64 MiB AS.
+                with open(tmp_path, "wb") as out:
+                    cut_db = sqlite3.connect(self.path)
+                    try:
+                        cut_db.execute("PRAGMA cache_size = -512")
+                        # Drive the range scan through events_key so the rows
+                        # come out in event_id order without a temp B-tree
+                        # sort (which would spill BLOB-bearing rows to temp
+                        # files and inflate write bytes and memory).  On a
+                        # WITHOUT ROWID table the secondary index also carries
+                        # the primary key (part, event_id).
+                        cursor = cut_db.execute("""
+                            SELECT e.event_id, e.body, e.part, e.inst
+                            FROM events e INDEXED BY events_key
+                            WHERE e.event_id >= ? AND e.event_id < ?
+                              AND e.part IN (?, ?)
+                            ORDER BY e.event_id
+                        """, (lo, hi, part, default))
+                        current_key = None
+                        seen_bodies = None
+                        for key, body, source_part, inst in cursor:
+                            if key != current_key:
+                                current_key = key
+                                seen_bodies = set()
+                            # Every physical copy is tracked for retirement,
+                            # including identical duplicates of one instance.
+                            copies.append((archive_id, key, source_part, inst))
+                            if body in seen_bodies:
+                                continue
+                            seen_bodies.add(body)
+                            if len(body) > MAX_ARCHIVE_BODY:
+                                raise PartitionConflict(
+                                    "archive body exceeds 64 KiB")
+                            count += 1
+                            if count > MAX_ARCHIVE_KEYS:
+                                raise PartitionConflict(
+                                    f"archive contains more than "
+                                    f"{MAX_ARCHIVE_KEYS} keys")
+                            frame = self._archive_digest_frame(key, body)
+                            hasher.update(frame)
+                            out.write(frame)
+                    finally:
+                        cut_db.close()
+
+                digest = hasher.digest()
+                # The cut is fixed and no SQLite lock/connection is held.
+                # The archive is not readable until the metadata commit.
+                if on_cut is not None:
+                    on_cut()
+
+                os.replace(tmp_path, final_path)
+                with self._transaction(write=True) as db:
+                    db.execute("""
+                        INSERT INTO archives(
+                            archive_id, part, lo, hi, count, digest, status)
+                        VALUES (?, ?, ?, ?, ?, ?, 'sealed')
+                    """, (archive_id, part, lo, hi, count, digest))
+                    db.executemany("""
+                        INSERT INTO archive_copies(
+                            archive_id, event_key, part, inst)
+                        VALUES (?, ?, ?, ?)
+                    """, copies)
+            except BaseException:
+                # A callback exception or process exit leaves no committed
+                # archive; remove the staging file so a same-name retry
+                # re-takes the cut cleanly.  os._exit bypasses this cleanup
+                # and the deterministic .tmp path is truncated on retry.
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+                raise
+
+            return count, digest
+
+    def archive_page(self, archive_id, after, limit):
+        """Return up to ``limit`` ``(key, body)`` records with key > after.
+
+        ``after is None`` starts from the first key.  Only successfully
+        sealed, not-yet-retired archives are pageable.
+        """
+        self._validate_archive_id(archive_id)
+        after = self._validate_sqlite_int(after, "after", allow_none=True)
+        if type(limit) is not int or not 1 <= limit <= MAX_ARCHIVE_PAGE_LIMIT:
+            raise ValueError("limit must be an integer from 1 to 32")
+
+        with self._transaction() as db:
+            row = db.execute(
+                "SELECT status FROM archives WHERE archive_id = ?",
+                (archive_id,)).fetchone()
+        if row is None or row[0] != "sealed":
+            raise PartitionConflict("archive is not readable")
+
+        final_path, _tmp = self._archive_file_paths(archive_id)
+        records = []
+        try:
+            with open(final_path, "rb") as archive:
+                while len(records) < limit:
+                    header = archive.read(_ARCHIVE_FRAME.size)
+                    if not header:
+                        break
+                    if len(header) != _ARCHIVE_FRAME.size:
+                        raise PartitionConflict("archive payload is truncated")
+                    key, length = _ARCHIVE_FRAME.unpack(header)
+                    body = archive.read(length)
+                    if len(body) != length:
+                        raise PartitionConflict("archive payload is truncated")
+                    if after is not None and key <= after:
+                        continue
+                    records.append((key, body))
+        except FileNotFoundError:
+            raise PartitionConflict("archive is not readable") from None
+        return records
+
+    def retire(self, archive_id, digest):
+        """Confirm an archive with the receiver-computed digest and retire
+        the cut instances that are still live.
+
+        Returns the number of distinct logical keys actually cleared.
+        Same-digest retries after confirmation return 0.
+        """
+        self._validate_archive_id(archive_id)
+        with self._archive_lock():
+            with self._transaction(write=True) as db:
+                row = db.execute(
+                    "SELECT digest, status FROM archives WHERE archive_id = ?",
+                    (archive_id,)).fetchone()
+                if row is None:
+                    raise PartitionConflict("archive is not readable")
+                stored_digest, status = row
+                if digest != stored_digest:
+                    raise PartitionConflict("archive digest mismatch")
+                if status == "confirmed":
+                    retired_count = 0
+                else:
+                    copies = db.execute("""
+                        SELECT event_key, part, inst
+                        FROM archive_copies
+                        WHERE archive_id = ?
+                    """, (archive_id,)).fetchall()
+                    retired_keys = set()
+                    for key, source_part, inst in copies:
+                        # Match the exact physical generation captured by the
+                        # cut: a later reinsert of the same key (even with the
+                        # same bytes) carries a new inst and is untouched.
+                        deleted = db.execute(
+                            "DELETE FROM events "
+                            "WHERE part = ? AND event_id = ? AND inst = ?",
+                            (source_part, key, inst))
+                        if deleted.rowcount > 0:
+                            retired_keys.add(key)
+                    db.execute(
+                        "DELETE FROM archive_copies WHERE archive_id = ?",
+                        (archive_id,))
+                    db.execute(
+                        "UPDATE archives SET status = 'confirmed' "
+                        "WHERE archive_id = ?",
+                        (archive_id,))
+                    retired_count = len(retired_keys)
+
+            # The metadata transition is committed and paging is revoked;
+            # reclaim the immutable payload so directory growth stays bounded.
+            # A concurrent page that opened the file first keeps its fd valid
+            # on Linux; new pages see the confirmed row and are refused.
+            final_path, _tmp = self._archive_file_paths(archive_id)
+            try:
+                os.unlink(final_path)
+            except FileNotFoundError:
+                pass
+            return retired_count
