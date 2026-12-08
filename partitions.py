@@ -11,6 +11,13 @@ import struct
 MAX_CANDIDATE_ROWS = 65536
 MAX_BATCH = 32
 
+# Key-range logical change subscriptions.
+MAX_SUBSCRIPTIONS = 2
+MAX_POLL_LIMIT = 32
+MIN_SUBSCRIPTION_CAPACITY = 16
+MAX_SUBSCRIPTION_CAPACITY = 64 * 1024 * 1024
+_SUBSCRIPTION_NAME_RE = re.compile(r"[A-Za-z0-9-]{1,32}\Z")
+
 # Cold-archive limits from the archive contract.
 MAX_ARCHIVE_KEYS = 1024
 MAX_ARCHIVE_BODY = 64 * 1024
@@ -76,11 +83,42 @@ _SCHEMA = """
         id INTEGER PRIMARY KEY CHECK (id = 1),
         next_inst INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS subs (
+        name TEXT PRIMARY KEY,
+        lo INTEGER NOT NULL,
+        hi INTEGER NOT NULL,
+        capacity INTEGER NOT NULL,
+        ack_seq INTEGER,
+        ack_key INTEGER,
+        CHECK (lo < hi),
+        CHECK (capacity >= 16 AND capacity <= 67108864)
+    );
+    CREATE TABLE IF NOT EXISTS sub_events (
+        sub TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        event_key INTEGER NOT NULL,
+        body BLOB,
+        cost INTEGER NOT NULL,
+        PRIMARY KEY (sub, seq, event_key)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS change_seq (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        next_seq INTEGER NOT NULL
+    );
 """
 
 
 class PartitionConflict(ValueError):
     pass
+
+
+class Backpressure(PartitionConflict):
+    """A subscription's unacked backlog would exceed its byte quota.
+
+    Raised inside the producing transaction after all legacy validation has
+    passed; the transaction rolls back so the real-time change and every
+    subscription queue stay consistent.
+    """
 
 
 class NoPartition(LookupError):
@@ -123,6 +161,11 @@ class Table:
             # last row of a key/table is deleted and reinserted.
             db.execute(
                 "INSERT OR IGNORE INTO inst_seq(id, next_inst) "
+                "VALUES (1, 1)")
+            # Persistent monotonic commit sequence shared by every record of
+            # one effective change across all subscriptions.
+            db.execute(
+                "INSERT OR IGNORE INTO change_seq(id, next_seq) "
                 "VALUES (1, 1)")
 
     @contextmanager
@@ -235,6 +278,12 @@ class Table:
                     raise PartitionConflict(
                         f"event {owned[0]} already belongs to a live partition")
                 db.execute("INSERT INTO defaults(name) VALUES (?)", (name,))
+                # Publishing the default makes every staged row of this
+                # partition visible for the first time.
+                default_rows = db.execute(
+                    "SELECT event_id, body FROM events WHERE part = ? "
+                    "ORDER BY event_id", (name,)).fetchall()
+                self._emit_subscription_changes(db, default_rows)
         return None
 
     def attach(self, name, lo, hi):
@@ -272,6 +321,10 @@ class Table:
                             f"default event {clash[0]} lies inside [{lo}, {hi})")
                 db.execute("UPDATE parts SET lo = ?, hi = ? WHERE name = ?",
                            (lo, hi, name))
+                published_rows = db.execute(
+                    "SELECT event_id, body FROM events WHERE part = ? "
+                    "ORDER BY event_id", (name,)).fetchall()
+                self._emit_subscription_changes(db, published_rows)
         return None
 
     def insert(self, key, body):
@@ -301,19 +354,25 @@ class Table:
             inst = self._next_inst_block(db, 1)
             part = db.execute("SELECT name FROM parts WHERE lo <= ? AND hi > ?",
                               (key, key)).fetchone()
+            routed_to = None
             if part is not None:
                 db.execute(
                     "INSERT INTO events(part, event_id, body, inst) "
                     "VALUES (?, ?, ?, ?)",
                     (part[0], key, body, inst))
-                return part[0]
-            if default is not None:
+                routed_to = part[0]
+            elif default is not None:
                 db.execute(
                     "INSERT INTO events(part, event_id, body, inst) "
                     "VALUES (?, ?, ?, ?)",
                     (default, key, body, inst))
-                return default
-            raise NoPartition(key)
+                routed_to = default
+            else:
+                raise NoPartition(key)
+            # The duplicate check above guarantees this key was not logically
+            # visible, so this write is its first visibility.
+            self._emit_subscription_changes(db, [(key, body)])
+            return routed_to
 
     def read(self, lo, hi):
         with self._transaction() as db:
@@ -421,6 +480,29 @@ class Table:
         db.execute("DELETE FROM attach_job WHERE id = 1")
         db.execute("UPDATE parts SET lo = ?, hi = ? WHERE name = ?",
                    (lo, hi, name))
+        # Subscription bookkeeping is only needed when someone is listening;
+        # the legacy publish path keeps its original tiny VM footprint.
+        if db.execute("SELECT 1 FROM subs LIMIT 1").fetchone() is None:
+            return
+        default = self._default_name(db)
+        candidate_rows = db.execute(
+            "SELECT event_id, body FROM events WHERE part = ? "
+            "ORDER BY event_id", (name,)).fetchall()
+        default_pairs = set()
+        if default is not None:
+            # Range-scoped scan through the (part, event_id) primary key.
+            # A same-key, same-byte default copy written before publication
+            # (including during a scan callback) is the same logical record:
+            # its first visibility already produced the subscription delivery,
+            # so the publication emits no second copy for that key.
+            default_rows = db.execute("""
+                SELECT event_id, body FROM events
+                WHERE part = ? AND event_id >= ? AND event_id < ?
+            """, (default, lo, hi)).fetchall()
+            default_pairs = {(key, body) for key, body in default_rows}
+        changes = [(key, body) for key, body in candidate_rows
+                   if (key, body) not in default_pairs]
+        self._emit_subscription_changes(db, changes)
 
     def cancel_attach(self, name, batch, checkpoint):
         self._validate_online(batch, checkpoint)
@@ -467,6 +549,221 @@ class Table:
                         WHERE id = 1
                     """, (scan_count, scan_last_key))
                 checkpoint(scan_count)
+
+    # ------------------------------------------------------------------
+    # Key-range logical change subscriptions
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _validate_subscription_name(name):
+        if not isinstance(name, str) or \
+                _SUBSCRIPTION_NAME_RE.fullmatch(name) is None:
+            raise ValueError(
+                "subscription name must be 1..32 ASCII letters, "
+                "digits or hyphens")
+
+    def _alloc_change_seq(self, db):
+        """Allocate one persistent commit seq inside the current write tx."""
+        seq = db.execute(
+            "SELECT next_seq FROM change_seq WHERE id = 1").fetchone()[0]
+        db.execute("UPDATE change_seq SET next_seq = ? WHERE id = 1",
+                   (seq + 1,))
+        return seq
+
+    @staticmethod
+    def _unacked_cost(db, sub_name, ack_seq, ack_key):
+        if ack_seq is None:
+            row = db.execute(
+                "SELECT COALESCE(SUM(cost), 0) FROM sub_events "
+                "WHERE sub = ?", (sub_name,)).fetchone()
+        else:
+            row = db.execute("""
+                SELECT COALESCE(SUM(cost), 0) FROM sub_events
+                WHERE sub = ?
+                  AND (seq > ? OR (seq = ? AND event_key > ?))
+            """, (sub_name, ack_seq, ack_seq, ack_key)).fetchone()
+        return int(row[0])
+
+    def _emit_subscription_changes(self, db, changes):
+        """Record one shared-seq delivery per matching subscription.
+
+        ``changes`` is an ordered sequence of ``(key, body)`` pairs for the
+        single effective commit running in ``db``; ``body is None`` marks a
+        logical deletion.  Every inserted row for this call uses the same
+        seq, and each subscription only sees keys in its half-open range.
+
+        Quota is judged against the currently unacked prefix *before* any
+        row is inserted.  Raising ``Backpressure`` aborts the caller's
+        transaction, so the real-time mutation and all subscription queues
+        roll back together.
+        """
+        subs = db.execute("""
+            SELECT name, lo, hi, capacity, ack_seq, ack_key
+            FROM subs ORDER BY name
+        """).fetchall()
+        if not subs:
+            return
+        change_list = list(changes)
+        if not change_list:
+            return
+
+        planned = []
+        for name, lo, hi, capacity, ack_seq, ack_key in subs:
+            rows = []
+            added_cost = 0
+            for key, body in change_list:
+                if lo <= key < hi:
+                    # Each unacked record bills 16 bytes of framing plus the
+                    # raw body; a deletion (body NULL) bills exactly 16.
+                    cost = 16 if body is None else 16 + len(body)
+                    rows.append((key, body, cost))
+                    added_cost += cost
+            if not rows:
+                continue
+            used_cost = self._unacked_cost(db, name, ack_seq, ack_key)
+            if used_cost + added_cost > capacity:
+                raise Backpressure(
+                    f"subscription {name!r} quota {capacity} bytes exceeded: "
+                    f"{used_cost} unacked plus {added_cost} newly added")
+            planned.append((name, rows))
+
+        if not planned:
+            return
+        seq = self._alloc_change_seq(db)
+        for name, rows in planned:
+            db.executemany("""
+                INSERT INTO sub_events(sub, seq, event_key, body, cost)
+                VALUES (?, ?, ?, ?, ?)
+            """, [(name, seq, key, body, cost)
+                  for key, body, cost in rows])
+
+    def subscribe(self, name, lo, hi, capacity):
+        """Register a persistent ``[lo, hi)`` change subscription.
+
+        Returns ``None``.  Only logical changes committed after this call
+        are delivered.  At most two distinct subscription names may exist
+        per database, and none may be registered while an attach/cancel is
+        running or a recorded online-attach job is unresolved.
+        """
+        self._validate_subscription_name(name)
+        lo = self._validate_sqlite_int(lo, "lo")
+        hi = self._validate_sqlite_int(hi, "hi")
+        if lo >= hi:
+            raise ValueError("expected a nonempty integer interval")
+        if type(capacity) is not int or not (
+                MIN_SUBSCRIPTION_CAPACITY <= capacity
+                <= MAX_SUBSCRIPTION_CAPACITY):
+            raise ValueError(
+                "capacity must be a non-boolean integer from 16 to "
+                "64 MiB (67108864) bytes")
+
+        # The attach lock covers a live attach/cancel in this or another
+        # process; the durable attach_job row covers a process that exited
+        # mid-attach (or a paused cancellation).
+        with self._attach_lock():
+            with self._transaction(write=True) as db:
+                if db.execute(
+                        "SELECT 1 FROM attach_job WHERE id = 1").fetchone():
+                    raise PartitionConflict(
+                        "an attach or cancellation is pending")
+                if db.execute("SELECT 1 FROM subs WHERE name = ?",
+                             (name,)).fetchone():
+                    raise PartitionConflict(
+                        f"subscription name {name!r} is already used")
+                if db.execute(
+                        "SELECT COUNT(*) FROM subs").fetchone()[0] \
+                        >= MAX_SUBSCRIPTIONS:
+                    raise PartitionConflict(
+                        f"at most {MAX_SUBSCRIPTIONS} subscriptions may be "
+                        "registered per database")
+                watermark = db.execute(
+                    "SELECT next_seq FROM change_seq WHERE id = 1"
+                ).fetchone()[0]
+                # Consume the registration's own sequence so every delivery
+                # seq is strictly newer than the registration commit.
+                db.execute(
+                    "UPDATE change_seq SET next_seq = ? WHERE id = 1",
+                    (watermark + 1,))
+                db.execute("""
+                    INSERT INTO subs(
+                        name, lo, hi, capacity, ack_seq, ack_key)
+                    VALUES (?, ?, ?, ?, NULL, NULL)
+                """, (name, lo, hi, capacity))
+        return None
+
+    def poll(self, name, limit):
+        """Return up to ``limit`` ``(seq, key, body)`` unacked records.
+
+        Records come from the unacknowledged head in ``(seq, key)`` order;
+        inserts carry the raw body and logical deletions carry ``body=None``.
+        """
+        self._validate_subscription_name(name)
+        if type(limit) is not int or not 1 <= limit <= MAX_POLL_LIMIT:
+            raise ValueError("limit must be a non-boolean integer "
+                             "from 1 to 32")
+        with self._transaction() as db:
+            sub = db.execute(
+                "SELECT ack_seq, ack_key FROM subs WHERE name = ?",
+                (name,)).fetchone()
+            if sub is None:
+                raise PartitionConflict(
+                    f"unknown subscription {name!r}")
+            ack_seq, ack_key = sub
+            if ack_seq is None:
+                rows = db.execute("""
+                    SELECT seq, event_key, body FROM sub_events
+                    WHERE sub = ?
+                    ORDER BY seq, event_key
+                    LIMIT ?
+                """, (name, limit)).fetchall()
+            else:
+                rows = db.execute("""
+                    SELECT seq, event_key, body FROM sub_events
+                    WHERE sub = ?
+                      AND (seq > ? OR (seq = ? AND event_key > ?))
+                    ORDER BY seq, event_key
+                    LIMIT ?
+                """, (name, ack_seq, ack_seq, ack_key, limit)).fetchall()
+        return [(seq, key, None if body is None else bytes(body))
+                for seq, key, body in rows]
+
+    def ack(self, name, through):
+        """Acknowledge the whole prefix through cursor ``(seq, key)``.
+
+        The cursor must name a delivered, currently unacked record.  A
+        repeated or earlier cursor acknowledges nothing and returns
+        ``None``; a cursor that never named a delivery raises
+        ``PartitionConflict``.  Acking releases only this subscription's
+        quota.
+        """
+        self._validate_subscription_name(name)
+        if not isinstance(through, (tuple, list)) or len(through) != 2:
+            raise ValueError("through must be a (seq, key) cursor")
+        through_seq = self._validate_sqlite_int(through[0], "seq")
+        through_key = self._validate_sqlite_int(through[1], "key")
+        with self._transaction(write=True) as db:
+            sub = db.execute(
+                "SELECT ack_seq, ack_key FROM subs WHERE name = ?",
+                (name,)).fetchone()
+            if sub is None:
+                raise PartitionConflict(
+                    f"unknown subscription {name!r}")
+            ack_seq, ack_key = sub
+            cursor = db.execute("""
+                SELECT 1 FROM sub_events
+                WHERE sub = ? AND seq = ? AND event_key = ?
+            """, (name, through_seq, through_key)).fetchone()
+            if cursor is None:
+                raise PartitionConflict(
+                    "ack cursor does not name a subscription record")
+            if ack_seq is not None and \
+                    (through_seq, through_key) <= (ack_seq, ack_key):
+                # Duplicate ack of the frontier or an earlier prefix cursor.
+                return None
+            db.execute(
+                "UPDATE subs SET ack_seq = ?, ack_key = ? WHERE name = ?",
+                (through_seq, through_key, name))
+        return None
 
     # ------------------------------------------------------------------
     # Cold archives: seal a fixed visible cut of one published partition,
@@ -749,6 +1046,22 @@ class Table:
                         "WHERE archive_id = ?",
                         (archive_id,))
                     retired_count = len(retired_keys)
+
+                    # Deliver a deletion only for keys whose last visible
+                    # logical copy is gone.  A key that still has a captured
+                    # or post-cut live row (another physical generation) did
+                    # not disappear and produces no event.
+                    default = self._default_name(db)
+                    disappeared = []
+                    for key in sorted(retired_keys):
+                        still_visible = db.execute("""
+                            SELECT 1 FROM events e JOIN parts p ON p.name = e.part
+                            WHERE e.event_id = ?
+                              AND (p.lo IS NOT NULL OR e.part = ?) LIMIT 1
+                        """, (key, default)).fetchone()
+                        if still_visible is None:
+                            disappeared.append((key, None))
+                    self._emit_subscription_changes(db, disappeared)
 
             # The metadata transition is committed and paging is revoked;
             # reclaim the immutable payload so directory growth stays bounded.

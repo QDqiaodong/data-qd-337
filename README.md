@@ -33,6 +33,25 @@ Only one attach may be in flight per database, enforced by a `path + ".attach-lo
 
 Every `Table` connection used by the entry methods runs a SQLite progress handler, so a test can count VM steps for every connection opened by an attach or cancellation. The budget per segment (entry to first callback, between callbacks, last callback to return) is `1000 + 128 * batch`; a candidate with no rows is measured as one operation. A single-key `read(k, k + 1)` in a pending or newly attached range stays under 1000 steps.
 
+## Key-range change subscriptions
+
+`subscribe(name, lo, hi, capacity)` registers a durable, half-open `[lo, hi)` logical-change subscription and returns `None`. Only changes committed after registration are delivered. `name` is 1–32 ASCII letters, digits or hyphens; `lo`/`hi` are non-boolean SQLite signed integers with `lo < hi`; `capacity` is a non-boolean integer from 16 bytes to 64 MiB. Malformed arguments raise `ValueError`; an unknown subscription, a reused name, more than two distinct names per database (there is no unsubscribe), or registration while an attach/cancel is running or a recorded online-attach job is unresolved raises `PartitionConflict`.
+
+`poll(name, limit)` returns up to `limit` (1–32, non-boolean) records `(seq, key, body)` from the unacknowledged head, ordered by `(seq, key)`. `seq` is a persistent monotonic commit sequence (gaps are allowed); every record produced by one effective commit shares the same `seq` across all subscriptions. New records carry the raw bytes; logical deletions carry `body is None`.
+
+`ack(name, through)` acknowledges the whole prefix through the cursor `(seq, key)` and returns `None`. The cursor must name a delivered record; a repeated or earlier cursor is a no-op, and any other cursor raises `PartitionConflict`. The ack frontier is durable, so reopening a process redelivers the same unacked prefix; delivery bodies are copied into the subscription store, so source rows being retired or a key being reinserted never rewrites an old delivery.
+
+Each unacked record bills `16 + len(body)` bytes (a deletion bills exactly 16). After the legacy validation of an operation passes, if any subscription's current unacked billing plus that operation's net-new records exceeds its `capacity`, the whole transaction raises `Backpressure` (a `PartitionConflict` subclass) and rolls back: the real-time mutation and every subscription queue stay unchanged. A successful `ack` releases only that subscription's quota; writes outside a subscription's range never bill it and keep committing while its consumer is behind. Online attachment judges quota only at the atomic final publication; a rejection leaves the durable scan progress intact, so the same `attach_online` can be re-entered after an `ack`, or the job cancelled through the original `cancel_attach`.
+
+Delivery follows `read`'s logical visibility:
+
+* `stage`, the attach scan checks, and `cancel_attach` deliver nothing.
+* `set_default`, plain `attach`, `attach_online` publication and `insert` deliver only keys that become visible for the first time.
+* At online publication a candidate key whose same-key, same-byte record was already written to the default (before or during the scan window) is delivered only by that earlier default write; the publication emits no duplicate.
+* `seal` delivers nothing; `retire` appends one deletion per logical key that actually disappears (a key with a surviving visible copy emits nothing); a wrong digest or a confirmed-archive retry delivers nothing.
+
+`test_subscriptions.py` covers validation, ordering, prefix acks, restart redelivery, quota atomicity, every visibility rule and the full cross-process acceptance scenario. `measure_acceptance.py` runs the specified `batch=8` / 2048 single-byte candidate acceptance (A covers all with capacity `17*2048+32`, B covers the first two keys with capacity 34; the first callback's other process writes the first key's identical bytes to the default and a 32-byte out-of-candidate record for A, then kills the attach process; the first re-entry is rejected by A's quota `65 + 2047*17 = 34864 > 34848`; acking only A makes the re-entry publish 2047 remaining candidates in one commit while B keeps one first-key record plus the shared-seq second key; an archive retire of the third candidate key followed by a new-byte reinsert yields old body → delete → new body). It writes `vm_steps_record.json`. Measured on the reference machine: resume scan segments peak at 508 VM steps (cap `1000 + 128*8 = 2024`) with both subscriptions registered; the rejected final-publish connection costs 10533 steps; the successful publish call totals 64023 steps (189 for its validation transaction and 63834 for the fan-out publication transaction).
+
 ## Cold archives and per-instance retirement
 
 A cold receiver pages a fixed cut of one published partition and confirms the full receipt by digest; the source then retires exactly the cut instances while the partition keeps routing new writes.
